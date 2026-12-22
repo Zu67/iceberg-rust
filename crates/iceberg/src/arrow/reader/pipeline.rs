@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use arrow_schema::{DataType, Field};
+use arrow_schema::{DataType, Field, SchemaRef as ArrowSchemaRef};
 use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::arrow_reader::{
     ArrowPredicate, ArrowReaderMetadata, ArrowReaderOptions, RowFilter,
@@ -40,6 +40,7 @@ use super::row_lineage::synthesize_row_id_column;
 use super::{
     ArrowFileReader, ArrowReader, ParquetReadOptions, add_fallback_field_ids_to_arrow_schema,
     apply_name_mapping_to_arrow_schema, coerce_list_layouts, find_leaf_by_field_id,
+    strip_two_level_list_element_field_ids,
 };
 use crate::arrow::build_partition_constant;
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
@@ -233,7 +234,7 @@ impl FileScanTaskReader {
 
         let install_row_number = need_row_number || no_data_columns_projected;
 
-        let arrow_metadata = Self::configure_arrow_reader_metadata(
+        let (arrow_metadata, projection_schema) = Self::configure_arrow_reader_metadata(
             arrow_metadata,
             &task,
             missing_field_ids,
@@ -326,7 +327,7 @@ impl FileScanTaskReader {
             &project_field_ids_without_metadata,
             task.schema(),
             record_batch_stream_builder.parquet_schema(),
-            record_batch_stream_builder.schema(),
+            &projection_schema,
             use_position_fallback, // Whether to use position-based (true) or field-ID-based (false) projection
         )?;
 
@@ -552,7 +553,7 @@ impl FileScanTaskReader {
 
             let (iceberg_field_ids, field_id_map) = ArrowReader::build_field_id_set_and_map(
                 record_batch_stream_builder.parquet_schema(),
-                record_batch_stream_builder.schema(),
+                &projection_schema,
                 &predicate,
                 use_position_fallback,
             )?;
@@ -639,7 +640,7 @@ impl FileScanTaskReader {
             row_filter_predicates.extend(ArrowReader::build_equality_delete_predicates(
                 &eq_delete_sets,
                 record_batch_stream_builder.parquet_schema(),
-                record_batch_stream_builder.schema(),
+                &projection_schema,
                 use_position_fallback,
                 task.schema(),
                 task.partition_spec().map(Arc::as_ref),
@@ -704,12 +705,16 @@ impl FileScanTaskReader {
 
     /// Applies all task-specific schema and virtual-column options, rebuilding the
     /// Arrow reader metadata at most once.
+    ///
+    /// Returns the reader metadata and the Arrow schema that still carries every mapped
+    /// field id, including two-level list elements that parquet-rs will not accept on the
+    /// reader schema (https://github.com/apache/arrow-rs/issues/12832).
     fn configure_arrow_reader_metadata(
         arrow_metadata: ArrowReaderMetadata,
         task: &FileScanTask,
         missing_field_ids: bool,
         install_row_number: bool,
-    ) -> Result<ArrowReaderMetadata> {
+    ) -> Result<(ArrowReaderMetadata, ArrowSchemaRef)> {
         // Schema resolution follows the Iceberg Column Projection rule:
         // "Columns in Iceberg data files are selected by field id."
         // https://iceberg.apache.org/spec/#column-projection
@@ -741,10 +746,15 @@ impl FileScanTaskReader {
         } else if coerced_lists.is_some() || install_row_number {
             Arc::clone(file_schema)
         } else {
-            return Ok(arrow_metadata);
+            let schema = Arc::clone(arrow_metadata.schema());
+            return Ok((arrow_metadata, schema));
         };
 
-        let mut options = ArrowReaderOptions::new().with_schema(Arc::clone(&arrow_schema));
+        let reader_schema =
+            strip_two_level_list_element_field_ids(&arrow_schema, arrow_metadata.parquet_schema())
+                .unwrap_or_else(|| Arc::clone(&arrow_schema));
+
+        let mut options = ArrowReaderOptions::new().with_schema(Arc::clone(&reader_schema));
         if install_row_number {
             let row_number_field = Arc::new(
                 Field::new(RESERVED_COL_NAME_POS, DataType::Int64, false)
@@ -757,17 +767,19 @@ impl FileScanTaskReader {
             options = options.with_virtual_columns(vec![row_number_field])?;
         }
 
-        ArrowReaderMetadata::try_new(Arc::clone(arrow_metadata.metadata()), options).map_err(|e| {
-            Error::new(
-                ErrorKind::Unexpected,
-                format!(
-                    "Failed to create ArrowReaderMetadata with the configured reader options \
-                     (missing_field_ids: {missing_field_ids}, \
-                      install_row_number: {install_row_number}, schema: {arrow_schema})"
-                ),
-            )
-            .with_source(e)
-        })
+        let metadata = ArrowReaderMetadata::try_new(Arc::clone(arrow_metadata.metadata()), options)
+            .map_err(|e| {
+                Error::new(
+                    ErrorKind::Unexpected,
+                    format!(
+                        "Failed to create ArrowReaderMetadata with the configured reader options \
+                             (missing_field_ids: {missing_field_ids}, \
+                              install_row_number: {install_row_number}, schema: {reader_schema})"
+                    ),
+                )
+                .with_source(e)
+            })?;
+        Ok((metadata, arrow_schema))
     }
 
     /// Reads bloom filters for relevant columns and evaluates the predicate

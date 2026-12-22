@@ -28,7 +28,8 @@ use arrow_schema::{
     DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
-use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
+use parquet::basic::{ConvertedType, LogicalType, Repetition};
+use parquet::schema::types::{SchemaDescriptor, Type as ParquetType, TypePtr};
 
 use super::{ArrowReader, CollectFieldIdVisitor};
 use crate::arrow::schema::validate_variant_storage;
@@ -870,6 +871,152 @@ fn try_map_fields(
         mapped.push(map_field(field)?);
     }
     Ok(Fields::from(mapped))
+}
+
+/// parquet-rs `visit_list` builds a two-level list's Arrow element with `Field::new` and
+/// ignores schema-hint metadata on that field (https://github.com/apache/arrow-rs/issues/12832).
+/// Name mapping still assigns the element's field id; strip it only from the schema passed
+/// to `ArrowReaderOptions::with_schema`. Projection keeps the mapped schema.
+pub(super) fn strip_two_level_list_element_field_ids(
+    arrow_schema: &ArrowSchemaRef,
+    parquet_schema: &SchemaDescriptor,
+) -> Option<ArrowSchemaRef> {
+    let fields = strip_two_level_in_fields(
+        arrow_schema.fields(),
+        parquet_schema.root_schema().get_fields(),
+    )?;
+    Some(Arc::new(ArrowSchema::new_with_metadata(
+        fields,
+        arrow_schema.metadata().clone(),
+    )))
+}
+
+fn is_list_annotated(parquet_type: &ParquetType) -> bool {
+    if !parquet_type.is_group() {
+        return false;
+    }
+    let basic_info = parquet_type.get_basic_info();
+    matches!(basic_info.logical_type_ref(), Some(LogicalType::List))
+        || basic_info.converted_type() == ConvertedType::LIST
+}
+
+fn is_map_annotated(parquet_type: &ParquetType) -> bool {
+    if !parquet_type.is_group() {
+        return false;
+    }
+    let basic_info = parquet_type.get_basic_info();
+    matches!(basic_info.logical_type_ref(), Some(LogicalType::Map))
+        || matches!(
+            basic_info.converted_type(),
+            ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE
+        )
+}
+
+fn is_repeated(parquet_type: &ParquetType) -> bool {
+    let basic_info = parquet_type.get_basic_info();
+    basic_info.has_repetition() && basic_info.repetition() == Repetition::REPEATED
+}
+
+fn has_single_repeated_child(parquet_type: &ParquetType) -> bool {
+    if !parquet_type.is_group() {
+        return false;
+    }
+    let children = parquet_type.get_fields();
+    children.len() == 1 && is_repeated(&children[0])
+}
+
+/// Matches parquet-rs `visit_list`: the repeated child is itself the element.
+fn is_two_level_list(parquet_type: &ParquetType) -> bool {
+    if !is_list_annotated(parquet_type) {
+        return false;
+    }
+    let fields = parquet_type.get_fields();
+    if fields.len() != 1 {
+        return false;
+    }
+    let repeated = &fields[0];
+    if !is_repeated(repeated) {
+        return false;
+    }
+    if repeated.is_primitive() {
+        return true;
+    }
+    let items = repeated.get_fields();
+    items.len() != 1
+        || (!is_list_annotated(repeated)
+            && !has_single_repeated_child(repeated)
+            && (repeated.name() == "array"
+                || repeated.name().strip_suffix("_tuple") == Some(parquet_type.name())))
+}
+
+fn strip_parquet_field_id(field: &FieldRef) -> Option<FieldRef> {
+    if !field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY) {
+        return None;
+    }
+    let mut field = field.as_ref().clone();
+    field.metadata_mut().remove(PARQUET_FIELD_ID_META_KEY);
+    Some(Arc::new(field))
+}
+
+fn strip_two_level_in_fields(fields: &Fields, parquet_fields: &[TypePtr]) -> Option<Fields> {
+    if fields.len() != parquet_fields.len() {
+        return None;
+    }
+    let mut changed = false;
+    let mut out = Vec::with_capacity(fields.len());
+    for (field, parquet_type) in fields.iter().zip(parquet_fields.iter()) {
+        match strip_two_level_in_field(field, parquet_type) {
+            Some(new_field) => {
+                changed = true;
+                out.push(new_field);
+            }
+            None => out.push(Arc::clone(field)),
+        }
+    }
+    changed.then(|| Fields::from(out))
+}
+
+fn strip_two_level_in_field(field: &FieldRef, parquet_type: &ParquetType) -> Option<FieldRef> {
+    let data_type = match field.data_type() {
+        DataType::Struct(children)
+            if parquet_type.is_group()
+                && !is_list_annotated(parquet_type)
+                && !is_map_annotated(parquet_type) =>
+        {
+            DataType::Struct(strip_two_level_in_fields(
+                children,
+                parquet_type.get_fields(),
+            )?)
+        }
+        DataType::List(element) if is_list_annotated(parquet_type) => {
+            DataType::List(strip_two_level_list_element(element, parquet_type)?)
+        }
+        DataType::LargeList(element) if is_list_annotated(parquet_type) => {
+            DataType::LargeList(strip_two_level_list_element(element, parquet_type)?)
+        }
+        DataType::Map(entries, sorted) if is_map_annotated(parquet_type) => {
+            let key_value = parquet_type.get_fields().first()?;
+            DataType::Map(strip_two_level_in_field(entries, key_value)?, *sorted)
+        }
+        _ => return None,
+    };
+    Some(Arc::new(field.as_ref().clone().with_data_type(data_type)))
+}
+
+fn strip_two_level_list_element(element: &FieldRef, list_type: &ParquetType) -> Option<FieldRef> {
+    let repeated = list_type.get_fields().first()?;
+    if is_two_level_list(list_type) {
+        let stripped = strip_parquet_field_id(element);
+        let current = stripped.as_ref().unwrap_or(element);
+        strip_two_level_in_field(current, repeated).or(stripped)
+    } else {
+        let inner = if repeated.is_group() && repeated.get_fields().len() == 1 {
+            repeated.get_fields().first().unwrap()
+        } else {
+            repeated
+        };
+        strip_two_level_in_field(element, inner)
+    }
 }
 
 /// Rewrites file-side Arrow `FixedSizeList` and `ListView` hints to `List`, and `LargeListView`
@@ -2251,6 +2398,167 @@ message schema {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    fn name_mapped_int_list_table() -> (Arc<Schema>, Arc<NameMapping>) {
+        let entry =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let mapping = Arc::new(NameMapping::new(vec![
+            entry(1, "l", vec![entry(2, "element", vec![])]),
+            entry(3, "after", vec![]),
+        ]));
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "l",
+                        Type::List(crate::spec::ListType::new(
+                            NestedField::list_element(2, Type::Primitive(PrimitiveType::Int), true)
+                                .into(),
+                        )),
+                    )
+                    .into(),
+                    NestedField::optional(3, "after", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        (schema, mapping)
+    }
+
+    fn write_name_mapped_int_list_parquet(message: &str, path: &std::path::Path, list_def: i16) {
+        use parquet::data_type::Int32Type;
+        use parquet::file::writer::SerializedFileWriter;
+
+        let mut writer = SerializedFileWriter::new(
+            File::create(path).unwrap(),
+            Arc::new(parse_message_type(message).unwrap()),
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int32Type>()
+            .write_batch(&[10, 20], Some(&[list_def, list_def]), Some(&[0, 0]))
+            .unwrap();
+        column.close().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int32Type>()
+            .write_batch(&[1, 2], Some(&[1, 1]), None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+    }
+
+    async fn read_name_mapped_int_list_file(
+        path: &std::path::Path,
+        project_field_ids: Vec<i32>,
+    ) -> Vec<RecordBatch> {
+        let (schema, mapping) = name_mapped_int_list_table();
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(path.to_str().unwrap().to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema)
+            .with_project_field_ids(project_field_ids)
+            .with_name_mapping(Some(mapping))
+            .with_case_sensitive(true)
+            .build()
+            .unwrap();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+        let tasks = Box::pin(futures::stream::iter([Ok(task)])) as FileScanTaskStream;
+        reader
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap()
+    }
+
+    fn expected_name_mapped_int_list_batch(project_field_ids: &[i32]) -> RecordBatch {
+        use arrow_array::{Int32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+
+        use crate::arrow::schema_to_arrow_schema;
+
+        let (schema, _) = name_mapped_int_list_table();
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let list_field = match arrow_schema.field_with_name("l").unwrap().data_type() {
+            DataType::List(field) => Arc::clone(field),
+            other => panic!("expected list, got {other:?}"),
+        };
+        let list = Arc::new(
+            ListArray::try_new(
+                list_field,
+                OffsetBuffer::new(vec![0, 1, 2].into()),
+                Arc::new(Int32Array::from(vec![10, 20])),
+                None,
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        let after = Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
+        let (fields, columns): (Vec<_>, Vec<_>) = project_field_ids
+            .iter()
+            .map(|id| match *id {
+                1 => (
+                    arrow_schema.field_with_name("l").unwrap().clone(),
+                    list.clone(),
+                ),
+                3 => (
+                    arrow_schema.field_with_name("after").unwrap().clone(),
+                    after.clone(),
+                ),
+                other => panic!("unexpected projected field id {other}"),
+            })
+            .unzip();
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+    }
+
+    /// Regression test for #4023: a two-level list in a name-mapped file opens, including
+    /// when only another column is projected, and projecting the list itself uses the
+    /// element's mapped field id.
+    #[tokio::test]
+    async fn test_read_name_mapped_file_with_two_level_list() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("two_level.parquet");
+        write_name_mapped_int_list_parquet(
+            "message schema {
+            optional group l (LIST) { repeated int32 array; }
+            optional int32 after;
+        }",
+            &path,
+            2,
+        );
+
+        let after = read_name_mapped_int_list_file(&path, vec![3]).await;
+        assert_eq!(after, [expected_name_mapped_int_list_batch(&[3])]);
+        let list = read_name_mapped_int_list_file(&path, vec![1]).await;
+        assert_eq!(list, [expected_name_mapped_int_list_batch(&[1])]);
+    }
+
+    /// Three-level lists with name mapping still read, and the element keeps its field id.
+    #[tokio::test]
+    async fn test_read_name_mapped_file_with_three_level_list() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("three_level.parquet");
+        write_name_mapped_int_list_parquet(
+            "message schema {
+            optional group l (LIST) { repeated group list { required int32 element; } }
+            optional int32 after;
+        }",
+            &path,
+            2,
+        );
+
+        let batches = read_name_mapped_int_list_file(&path, vec![1, 3]).await;
+        assert_eq!(batches, [expected_name_mapped_int_list_batch(&[1, 3])]);
     }
 
     /// Every nested Arrow type gets IDs, with list and map entries matched by their spec names.
